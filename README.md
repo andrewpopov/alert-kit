@@ -191,7 +191,7 @@ transport is plugged in. Inject a fake `AlertTransport` (or a fake
 
 ## Standards
 
-See [`STANDARDS.md`](./STANDARDS.md) (synced from `agent_brain/knowledge/shared-package-standards.md`).
+See `agent_brain/knowledge/shared-package-standards.md` for the shared package standards.
 
 ## Project policies
 
