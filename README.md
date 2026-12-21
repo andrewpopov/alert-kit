@@ -1,8 +1,9 @@
 # @andrewpopov/alert-kit
 
 The **transport-pluggable alert primitive** for the fleet. A small contract
-(`AlertTransport`: `isConfigured` + `send`) plus one built-in transport —
-Discord, via incoming webhooks — so apps can fire `info`/`warn`/`error`/
+(`AlertTransport`: `isConfigured` + `send`) plus built-in Discord transports
+(incoming webhook, bot DM), a fallback composite and a pure suppression state
+machine — so apps can fire `info`/`warn`/`error`/
 `critical` alerts without hand-rolling embed formatting, per-severity
 routing, or 429 backoff each time.
 
@@ -64,7 +65,7 @@ const transport = createDiscordTransport({
 ## Install
 
 ```
-npm install github:andrewpopov/alert-kit#v0.6.2
+npm install github:andrewpopov/alert-kit#v0.7.1
 ```
 
 ## Use
@@ -92,22 +93,67 @@ await alerter.alert({ severity: 'critical', title: 'DB connection pool exhausted
 
 ## API
 
-| Export | Purpose |
-|---|---|
-| `createDiscordTransport(options)` | Build a Discord `AlertTransport`. |
-| `createAlerter(transport, options?)` | Build an `Alerter` bound to a transport. |
-| `alerter.alert(a)` | Send; **throws** if unconfigured or on transport failure. |
-| `alerter.alertBestEffort(a)` | Send if configured, else `{ sent: false }` (no throw). |
-| `alerter.info/warn/error/critical(title, opts?)` | Best-effort convenience wrappers. |
-| `alerter.isConfigured()` | Whether the bound transport has any route configured. |
-| `parseDeployMonitorEvent(json)` | Strictly parse/validate a deploy-kit monitor event; never throws. |
-| `severityFromDeployStatus(status, kind)` | Map deploy-kit's status/kind to a `Severity`; fails closed to `'critical'`. |
-| `alertsFromDeployEvent(event)` | Map a batched deploy-kit event to `Alert[]`. |
+One entry point, `@andrewpopov/alert-kit` (`src/index.ts`). Every transport implements `AlertTransport`.
 
-`Alert`: `{ severity, title, message?, fields?, service?, timestamp? }`.
-`DiscordTransportOptions`: `env`, `webhookUrl`, `severityWebhookUrls`,
-`service`, `username`, `timeoutMs`, `colors`, `retryOn429`, `fetchImpl`,
-`totalTimeoutMs`, `onSent`, `onSkipped`, `validateUrl`.
+### Alerter
+
+- `createAlerter(transport: AlertTransport, options?: AlerterOptions): Alerter`: binds strict-versus-best-effort semantics to a transport. `AlerterOptions.onSkipped({ severity, title })` runs when a best-effort alert is skipped as unconfigured; a throw from it is caught and logged with `console.error`.
+  - `alerter.isConfigured(): boolean`: true if the transport has any route.
+  - `alerter.alert(a: Alert): Promise<void>`: throws `AlertDeliveryError('UNCONFIGURED', ...)` ("Alerting is not configured for severity ...") when the transport has no route for `a.severity`; otherwise awaits `transport.send` and propagates its error.
+  - `alerter.alertBestEffort(a: Alert): Promise<AlertResult>`: resolves `{ sent: false }` when unconfigured for that severity. When sent, calls `transport.deliver` if it exists (result `{ sent: true, receipt }`), else `transport.send` (`{ sent: true }`). A genuine transport failure still throws.
+  - `alerter.info|warn|error|critical(title, opts?): Promise<AlertResult>`: `alertBestEffort` with that severity; `opts` is `Omit<Alert, 'severity' | 'title'>`.
+
+### Discord webhook transport
+
+- `createDiscordTransport(options?: DiscordTransportOptions = {}): AlertTransport`: posts rich embeds to Discord incoming webhooks; config is read lazily on every call.
+  - Options: `env` (default `process.env`), `webhookUrl`, `severityWebhookUrls`, `service`, `username`, `timeoutMs` (default `10000`), `totalTimeoutMs` (default none), `colors`, `retryOn429` (default `true`), `fetchImpl` (default global `fetch`), `onSent({ severity, title, webhookId })`, `onSkipped({ severity, title })`, `validateUrl(url)`.
+  - Route per severity: `severityWebhookUrls[sev]` or `env.DISCORD_WEBHOOK_URL_<SEV>`, else `webhookUrl` or `env.DISCORD_WEBHOOK_URL`, else `env.DISCORD_ALERT_WEBHOOK`.
+  - `isConfigured(severity?)`: with a severity, true iff it resolves to a route; without, true if any route exists.
+  - `send` and `deliver` throw `AlertDeliveryError`: `UNCONFIGURED` (no route; `onSkipped` runs first), `TIMEOUT` (per-request or `totalTimeoutMs` deadline), `RATE_LIMITED` (429 after the retry, or a retry that cannot fit the deadline), `SERVER_ERROR` (status >= 500), `DESTINATION_REJECTED` (other non-2xx), `NETWORK`. Messages never contain the webhook URL. `validateUrl` runs before every POST and its rejection propagates unchanged.
+  - `deliver` resolves an `AlertDeliveryReceipt`; a throwing `onSent` is caught and logged, never rejects a completed delivery.
+- `redactWebhookUrl(text: unknown, url?: string): string`: replaces `url` and anything webhook-shaped with `<redacted-webhook-url>`; coerces non-strings, never throws.
+
+### Discord DM transport
+
+- `createDiscordDmTransport(options?: DiscordDmTransportOptions = {}): AlertTransport`: opens a DM channel with a fixed user via the Discord REST API (`https://discord.com/api/v10`) and posts the embed. No per-severity routing; configured means a token and a user id both resolve.
+  - Options: `env` (default `process.env`), `botToken` (else `DISCORD_BOT_TOKEN`), `userId` (else `DISCORD_ALERT_DM_USER_ID`), `service` (else `DISCORD_ALERT_SERVICE`), `fetchImpl`, `timeoutMs` (default `5000` per HTTP call), `deadlineMs` (default `8000` for the whole delivery).
+  - Throws `AlertDeliveryError`: `UNCONFIGURED` ("Discord DM transport is not configured (missing bot token or recipient user id)"), `TIMEOUT`, `NETWORK`, `RATE_LIMITED` (including Discord codes 40003 and 40004, which are never retried locally), `SERVER_ERROR`, `DESTINATION_REJECTED`.
+- `redactBotToken(text: unknown, token?: string): string`: replaces `token` and `Bot <token>` shapes with `<redacted-bot-token>`.
+
+### Fallback composite
+
+- `createFallbackTransport(transports: FallbackTransportChild[], options?: FallbackTransportOptions): AlertTransport`: tries each child configured for the alert's severity in order and stops at the first delivery. `isConfigured(severity?)` is true iff any child is. The receipt carries `route` (winning label; index when unlabeled), `attempts` (children invoked) and `attemptedRoutes` when any earlier child was skipped or failed.
+  - `options.onDegraded(info: DegradedInfo)` runs when the first configured child did not deliver; a sync or async throw is contained and logged with a fixed message.
+  - Throws `AlertDeliveryError('UNCONFIGURED')` ("No fallback route is configured for severity ...") when no child is configured, else `AggregateAlertDeliveryError` when all configured children fail.
+- `class AggregateAlertDeliveryError extends AlertDeliveryError`: `code` is `ALL_ROUTES_FAILED`, `outcomes: AttemptedRouteOutcome[]`, `retryable` true iff any child failure was retryable.
+- `class AlertDeliveryError extends Error`: `new AlertDeliveryError(code, retryable, destinationId?, retryAfterMs?, message = code)`; fields `code`, `retryable`, `destinationId`, `retryAfterMs`.
+
+### Suppression (pure)
+
+- `initialSuppressionState(): SuppressionState`: `{ notif: 'healthy', failStreak: 0, recoverStreak: 0, lastAlertAtMs: 0, lastAlertedStatus: null }`.
+- `stepCheck(prev: SuppressionState | undefined, result: SuppressionCheckResult, opts: SuppressionOptions): SuppressionStep`: advances one check by one observation and returns `{ next, alert? }`. `ok`/`warn`/`crit` drive debounce (`failAfterRuns`), recovery (`recoverAfterRuns`), warn-to-crit escalation and reminders (`reAlertAfterMinutes`, `0` disables); `unknown` holds state and streaks. Port of deploy-kit `monitor.js` `stepCheck`. Never throws.
+- `unsentAlertState(prev, next): SuppressionState`: the state to persist when `stepCheck` produced an alert that was not delivered, so the same alert fires on the next run.
+
+### Deploy-kit bridge
+
+- `parseDeployMonitorEvent(json: string): ParseDeployMonitorEventResult`: never throws; returns `{ ok: true, event }` or `{ ok: false, error }` (for example `invalid JSON: ...`, `eventId must be a string`, `alerts[0].kind must be one of alert, escalation, reminder, recovery`). `status` is validated only as a string.
+- `severityFromDeployStatus(status, kind): Severity`: `crit` to `critical`, `warn` to `warn`, `ok` to `info`, anything else to `critical`.
+- `alertsFromDeployEvent(event: DeployMonitorEvent): Alert[]`: one `Alert` per contained alert, `service: 'deploy-kit'`, with `eventId`, `host`, `createdAtMs`, `alertId`, `kind`, `status` in `fields`.
+
+### Types
+
+- `Severity`: `'info' | 'warn' | 'error' | 'critical'`.
+- `Alert`: `{ severity, title, message?, fields?, service?, timestamp? }`.
+- `AlertResult`: `{ sent, receipt? }`.
+- `AlertTransport`: `isConfigured(severity?)`, `send(alert)`, optional `deliver(alert)`; `send` must throw on any failure.
+- `AlertDeliveryReceipt`: `{ destinationId?, attempts, route?, attemptedRoutes? }`.
+- `AlertDeliveryFailureCode`: `UNCONFIGURED | DESTINATION_REJECTED | RATE_LIMITED | TIMEOUT | NETWORK | SERVER_ERROR | ALL_ROUTES_FAILED`.
+- `AttemptedRouteOutcome`: `{ label, outcome: 'skipped' | 'failed', code?, retryable?, destinationId? }`.
+- `Alerter`, `AlerterOptions`: the alerter and its options.
+- `DiscordTransportOptions`, `DiscordDmTransportOptions`: transport options listed above.
+- `FallbackTransportEntry` (`{ transport, label? }`), `FallbackTransportChild` (a transport or an entry), `FallbackTransportOptions`, `DegradedInfo` (`{ severity, title, wonBy?, attemptedRoutes }`).
+- `SuppressionStatus` (`ok | warn | crit | unknown`), `NotificationPhase` (`healthy | alerted`), `SuppressionAlertKind` (`alert | recovery | escalation | reminder`), `SuppressionCheckResult`, `SuppressionState`, `SuppressionOptions`, `SuppressionAlert`, `SuppressionStep`.
+- `DeployMonitorEvent`, `DeployMonitorAlert`, `DeployMonitorStatus`, `DeployMonitorKind`, `ParseDeployMonitorEventResult`.
 
 ## Bridging deploy-kit monitor events
 
